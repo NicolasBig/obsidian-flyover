@@ -1,0 +1,38 @@
+/* Minimap box: overlays the right edge of the note. Colors come from theme variables, so they follow any theme change. */
+.flyover-box {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    z-index: 5;
+    overflow: hidden;
+    cursor: pointer;
+    touch-action: none;
+    background: color-mix(in srgb, var(--background-primary) var(--flyover-bg, 50%), transparent);
+}
+
+/* Rendered note, laid out at the note's width then scaled down. */
+.flyover-map {
+    transform-origin: 0 0;
+    pointer-events: none;
+    user-select: none;
+}
+
+.flyover-slider {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    border-radius: 2px;
+    background: var(--text-normal);
+    opacity: var(--flyover-slider-opacity, 0.3);
+}
+
+.flyover-box.is-dragging .flyover-slider {
+    opacity: calc(var(--flyover-slider-opacity, 0.3) + 0.15);
+}
+
+/* Hide the note's own scrollbar only where a minimap is shown (it sits under the minimap). */
+.flyover-on .cm-scroller::-webkit-scrollbar,
+.flyover-on .markdown-preview-view::-webkit-scrollbar {
+    display: none;
+}
