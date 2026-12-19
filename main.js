@@ -17,6 +17,7 @@ const {
     Component,
     Notice,
     debounce,
+    getFrontMatterInfo,
 } = require("obsidian");
 
 const DEFAULTS = {
@@ -36,6 +37,9 @@ class Minimap {
         this.component = null;
         this.frame = 0;
         this.track = 0; // slider travel in px
+        this.shift = 0; // map offset in px (long notes)
+        this.H = 0; // scaled map height
+        this.width = 0; // box width published to other plugins
 
         const el = view.contentEl;
         this.box = el.createDiv({ cls: "flyover-box" });
@@ -89,6 +93,7 @@ class Minimap {
         this.view.contentEl.toggleClass("flyover-on", on);
         this.button.toggleClass("is-active", on);
         if (on) this.render();
+        else this.publishWidth(0);
     }
 
     applySettings() {
@@ -104,17 +109,24 @@ class Minimap {
         const id = ++this.renderId;
         this.path = file.path;
 
+        // Properties are not part of the note body in the editor either. Read from the text itself:
+        // the metadata cache can still hold the old frontmatter position right after a modify.
         let text = await this.plugin.app.vault.cachedRead(file);
-        // Properties are not part of the note body in the editor either.
-        const fm = this.plugin.app.metadataCache.getFileCache(file)?.frontmatterPosition;
-        if (fm) text = text.slice(fm.end.offset);
+        text = text.slice(getFrontMatterInfo(text).contentStart);
 
         // Render next to the old content (attached, so post-processors can measure), then swap.
         const comp = new Component();
         comp.load();
         const content = this.map.createDiv({ cls: "markdown-rendered" });
         content.style.cssText = "position:absolute;visibility:hidden;width:100%";
-        await MarkdownRenderer.render(this.plugin.app, text, content, file.path, comp);
+        try {
+            await MarkdownRenderer.render(this.plugin.app, text, content, file.path, comp);
+        } catch (e) {
+            console.error("Flyover: render failed", file.path, e); // keep the previous map
+            content.remove();
+            comp.unload();
+            return;
+        }
 
         if (id !== this.renderId || !this.box.isConnected) {
             content.remove();
@@ -145,6 +157,7 @@ class Minimap {
         const width = sizer?.offsetWidth || s.clientWidth;
         this.map.style.width = `${width}px`;
         this.box.style.width = `${width * k}px`;
+        this.publishWidth(width * k);
 
         const H = this.map.offsetHeight * k;
         const V = this.box.clientHeight;
@@ -159,6 +172,15 @@ class Minimap {
         this.map.style.transform = `translateY(${-this.shift}px) scale(${k})`;
         this.slider.style.height = `${sliderH}px`;
         this.slider.style.transform = `translateY(${r * this.track}px)`;
+    }
+
+    // --flyover-width on the note: other plugins (Margin comments) keep their margin clear of the minimap.
+    // Their layout may narrow the note, which narrows the minimap: a 2 px threshold stops that loop.
+    publishWidth(w) {
+        if (Math.abs(w - this.width) <= 2 && w) return;
+        this.width = w;
+        if (w) this.view.contentEl.style.setProperty("--flyover-width", `${Math.round(w)}px`);
+        else this.view.contentEl.style.removeProperty("--flyover-width");
     }
 
     onPointerDown(e) {
@@ -201,6 +223,7 @@ class Minimap {
         this.resizeObserver.disconnect();
         this.view.contentEl.removeEventListener("scroll", this.requestSync, true);
         this.view.contentEl.removeClass("flyover-on");
+        this.publishWidth(0);
         this.component?.unload();
         this.box.remove();
         this.button.remove();

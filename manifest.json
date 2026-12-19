@@ -4,6 +4,6 @@
     "author": "Nicolas Bigot",
     "description": "A minimap of the whole note that follows your theme and never leaves hidden tabs behind. Fork of Note Minimap by Yair Segel.",
     "minAppVersion": "1.8.10",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "isDesktopOnly": false
 }
