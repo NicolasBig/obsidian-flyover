@@ -6,7 +6,9 @@
 //  - the minimap lives in the app DOM (no iframe), so it inherits the active theme,
 //    snippets and Style Settings classes, and follows them live;
 //  - proportional scrolling (like VS Code): a long note's minimap scrolls with the
-//    note, so the slider always reaches the end.
+//    note, so the slider always reaches the end;
+//  - follows typing live (reads the editor, not the saved file) and lines up the
+//    minimap with the note at every heading, so clicks land where they point.
 
 const {
     Plugin,
@@ -19,6 +21,40 @@ const {
     debounce,
     getFrontMatterInfo,
 } = require("obsidian");
+
+// Queries (Dataview, Tasks, search, Bases) would run a second time inside the minimap:
+// there they are shown as plain code. Inline Dataview (`= …`, `$= …`) stays plain text.
+const QUERY_FENCE = /^([ \t]*(?:`{3,}|~{3,})[ \t]*)(?:dataviewjs|dataview|tasks|query|base)\b/gim;
+const lighten = (text) => text.replace(QUERY_FENCE, "$1text").replace(/`(\$?=)/g, "`\u200b$1");
+
+// Piecewise-linear interpolation through increasing anchor points xs -> ys.
+const interp = (xs, ys, x) => {
+    let i = 1;
+    while (i < xs.length - 1 && x > xs[i]) i++;
+    const x0 = xs[i - 1], x1 = xs[i], y0 = ys[i - 1], y1 = ys[i];
+    return x1 > x0 ? y0 + ((x - x0) * (y1 - y0)) / (x1 - x0) : y0;
+};
+
+// Doc positions of the note's own headings (not in code blocks, callouts or the frontmatter).
+const headingPositions = (doc) => {
+    const out = [];
+    let fence = null;
+    for (let n = 1; n <= doc.lines; n++) {
+        const line = doc.line(n), t = line.text;
+        if (n === 1 && t === "---") {
+            while (n < doc.lines && doc.line(++n).text !== "---");
+            continue;
+        }
+        const f = /^\s*(`{3,}|~{3,})/.exec(t);
+        if (f) {
+            if (!fence) fence = f[1];
+            else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+            continue;
+        }
+        if (!fence && /^#{1,6}[ \t]/.test(t)) out.push(line.from);
+    }
+    return out;
+};
 
 const DEFAULTS = {
     enabledByDefault: true,
@@ -36,12 +72,14 @@ class Minimap {
         this.renderId = 0;
         this.component = null;
         this.frame = 0;
-        this.track = 0; // slider travel in px
         this.shift = 0; // map offset in px (long notes)
         this.H = 0; // scaled map height
         this.width = 0; // box width published to other plugins
+        this.dirty = false; // changed while hidden: render when shown again
+        this.heads = { doc: null, pos: [] }; // heading positions, cached per editor document
 
         const el = view.contentEl;
+        const win = (this.win = el.win || window); // popout windows have their own frame loop and observers
         this.box = el.createDiv({ cls: "flyover-box" });
         this.map = this.box.createDiv({ cls: "flyover-map" });
         this.map.inert = true; // rendered links/checkboxes must not take focus or clicks
@@ -50,18 +88,21 @@ class Minimap {
             this.setEnabled(!this.enabled)
         );
 
-        // Live typing reaches the file through autosave (~2 s), then this short debounce.
-        this.renderSoon = debounce(() => this.render(), 800, true);
+        // Typing re-renders half a second after the last key; a hidden minimap waits until it is shown.
+        this.renderSoon = debounce(() => {
+            if (this.box.isShown()) this.render();
+            else this.dirty = true;
+        }, 500, true);
         this.requestSync = () => {
             if (!this.frame)
-                this.frame = requestAnimationFrame(() => {
+                this.frame = win.requestAnimationFrame(() => {
                     this.frame = 0;
                     this.sync();
                 });
         };
         // scroll does not bubble: listen in capture phase so both edit and read scrollers are covered
         el.addEventListener("scroll", this.requestSync, true);
-        this.resizeObserver = new ResizeObserver(this.requestSync);
+        this.resizeObserver = new win.ResizeObserver(this.requestSync);
         this.resizeObserver.observe(el);
         this.resizeObserver.observe(this.map); // images, embeds, Dataview loading later
 
@@ -108,11 +149,12 @@ class Minimap {
         if (!this.enabled || !file) return;
         const id = ++this.renderId;
         this.path = file.path;
+        this.dirty = false;
 
-        // Properties are not part of the note body in the editor either. Read from the text itself:
-        // the metadata cache can still hold the old frontmatter position right after a modify.
-        let text = await this.plugin.app.vault.cachedRead(file);
-        text = text.slice(getFrontMatterInfo(text).contentStart);
+        // What the view holds now (typing included), not the last saved file.
+        // Properties are not part of the note body in the editor either.
+        let text = this.view.getViewData?.() ?? (await this.plugin.app.vault.cachedRead(file));
+        text = lighten(text.slice(getFrontMatterInfo(text).contentStart));
 
         // Render next to the old content (attached, so post-processors can measure), then swap.
         const comp = new Component();
@@ -140,9 +182,32 @@ class Minimap {
         this.requestSync();
     }
 
-    // Proportional mapping. r = scroll fraction of the note (0..1).
-    // Map of height H in a box of height V: when H > V the map itself shifts by r * (H - V),
-    // and the slider top is r * (min(H, V) - sliderHeight). Both ends are always reachable.
+    // Note y (px in the scroller) -> minimap y (px in the scaled map), through anchor points:
+    // the top, every heading found in both (source and live preview), and the bottom.
+    // Reading view uses the same renderer as the minimap, so the two ends are enough there.
+    anchors(s, k) {
+        const N = [0], M = [0];
+        const cm = this.view.getMode() === "source" && this.view.editor?.cm;
+        const content = this.map.firstElementChild;
+        if (cm && content) {
+            if (this.heads.doc !== cm.state.doc) this.heads = { doc: cm.state.doc, pos: headingPositions(cm.state.doc) };
+            const hs = content.querySelectorAll(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6");
+            if (hs.length && hs.length === this.heads.pos.length) {
+                const docTop = cm.documentTop - s.getBoundingClientRect().top + s.scrollTop;
+                const mapTop = content.getBoundingClientRect().top; // already scaled by the transform
+                hs.forEach((h, i) => {
+                    const n = docTop + cm.lineBlockAt(this.heads.pos[i]).top, m = h.getBoundingClientRect().top - mapTop;
+                    if (n > N[N.length - 1] && m > M[M.length - 1]) { N.push(n); M.push(m); }
+                });
+            }
+        }
+        N.push(Math.max(s.scrollHeight, N[N.length - 1] + 1));
+        M.push(Math.max(this.H, M[M.length - 1] + 1));
+        return [N, M];
+    }
+
+    // Proportional mapping. r = scroll fraction of the note (0..1). When the map (height H) is taller
+    // than the box (height V), the map itself shifts by r * (H - V); the slider covers the visible part.
     sync() {
         const s = this.scroller();
         if (!this.enabled || !s || !s.scrollHeight) return;
@@ -159,19 +224,22 @@ class Minimap {
         this.box.style.width = `${width * k}px`;
         this.publishWidth(width * k);
 
-        const H = this.map.offsetHeight * k;
-        const V = this.box.clientHeight;
-        const range = s.scrollHeight - s.clientHeight;
-        const r = range > 0 ? s.scrollTop / range : 0;
-        const visible = Math.min(H, V);
-        const sliderH = Math.min(visible, Math.max(8, (H * s.clientHeight) / s.scrollHeight));
-        this.track = Math.max(0, visible - sliderH);
-        this.shift = Math.max(0, H - V) * r;
-        this.H = H;
-
+        this.H = this.map.offsetHeight * k;
+        this.V = this.box.clientHeight;
+        [this.N, this.M] = this.anchors(s, k);
+        const { y, h } = this.slot(s, s.scrollTop);
         this.map.style.transform = `translateY(${-this.shift}px) scale(${k})`;
-        this.slider.style.height = `${sliderH}px`;
-        this.slider.style.transform = `translateY(${r * this.track}px)`;
+        this.slider.style.height = `${h}px`;
+        this.slider.style.transform = `translateY(${y}px)`;
+    }
+
+    // Slider top and height in the box for a given scroll position (sets this.shift).
+    slot(s, scrollTop) {
+        const range = s.scrollHeight - s.clientHeight;
+        this.shift = Math.max(0, this.H - this.V) * (range > 0 ? scrollTop / range : 0);
+        const a = interp(this.N, this.M, scrollTop), b = interp(this.N, this.M, scrollTop + s.clientHeight);
+        const h = Math.min(this.V, Math.max(8, b - a));
+        return { y: Math.min(Math.max(0, a - this.shift), Math.max(0, Math.min(this.H, this.V) - h)), h };
     }
 
     // --flyover-width on the note: other plugins (Margin comments) keep their margin clear of the minimap.
@@ -185,26 +253,32 @@ class Minimap {
 
     onPointerDown(e) {
         const s = this.scroller();
-        if (!s || e.button !== 0) return;
+        if (!s || e.button !== 0 || !this.N) return;
         e.preventDefault();
         const top = () => this.box.getBoundingClientRect().top;
+        const range = () => s.scrollHeight - s.clientHeight;
         let sliderTop = this.slider.getBoundingClientRect().top;
         const sliderH = this.slider.offsetHeight;
 
         let grab = e.clientY - sliderTop;
         if (grab < 0 || grab > sliderH) {
             // Click outside the slider: bring the clicked spot of the note to the middle of the screen.
-            const f = (e.clientY - top() + this.shift) / (this.H || 1);
-            s.scrollTop = f * s.scrollHeight - s.clientHeight / 2;
+            const noteY = interp(this.M, this.N, e.clientY - top() + this.shift);
+            s.scrollTop = noteY - s.clientHeight / 2;
             this.sync();
             sliderTop = this.slider.getBoundingClientRect().top;
             grab = Math.min(sliderH, Math.max(0, e.clientY - sliderTop));
         }
 
+        // Drag: find the scroll position that puts the slider under the pointer (the slider's place grows with it).
         const move = (ev) => {
-            const y = ev.clientY - top() - grab;
-            const r = this.track > 0 ? Math.min(1, Math.max(0, y / this.track)) : 0;
-            s.scrollTop = r * (s.scrollHeight - s.clientHeight);
+            const want = ev.clientY - top() - grab;
+            let lo = 0, hi = Math.max(0, range());
+            for (let i = 0; i < 24 && hi - lo > 0.5; i++) {
+                const mid = (lo + hi) / 2;
+                if (this.slot(s, mid).y < want) lo = mid; else hi = mid;
+            }
+            s.scrollTop = (lo + hi) / 2;
         };
         const end = () => {
             this.box.onpointermove = this.box.onpointerup = this.box.onpointercancel = null;
@@ -218,7 +292,7 @@ class Minimap {
 
     destroy() {
         this.renderId++;
-        cancelAnimationFrame(this.frame);
+        this.win.cancelAnimationFrame(this.frame);
         this.renderSoon.cancel();
         this.resizeObserver.disconnect();
         this.view.contentEl.removeEventListener("scroll", this.requestSync, true);
@@ -244,6 +318,11 @@ class Flyover extends Plugin {
         this.registerEvent(
             this.app.vault.on("modify", (file) => {
                 for (const m of this.maps.values()) if (m.view.file === file) m.renderSoon();
+            })
+        );
+        this.registerEvent(
+            this.app.workspace.on("editor-change", (editor, info) => {
+                for (const m of this.maps.values()) if (m.view === info || m.view.editor === editor) m.renderSoon();
             })
         );
 
@@ -272,7 +351,7 @@ class Flyover extends Plugin {
             seen.add(view);
             let m = this.maps.get(view);
             if (!m) this.maps.set(view, (m = new Minimap(this, view)));
-            else if (m.enabled && m.path !== view.file?.path) m.render();
+            else if (m.enabled && (m.path !== view.file?.path || (m.dirty && m.box.isShown()))) m.render();
             else m.requestSync(); // mode switch, resize
         }
         for (const [view, m] of this.maps)
@@ -337,3 +416,4 @@ class MinimapSettingTab extends PluginSettingTab {
 }
 
 module.exports = Flyover;
+Object.assign(module.exports, { interp, lighten, headingPositions }); // pour selftest.js

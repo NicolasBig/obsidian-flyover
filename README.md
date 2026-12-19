@@ -9,6 +9,10 @@ Flyover is a fork and rewrite of [Note Minimap](https://github.com/YairSegel/Obs
 - The minimap shows the whole note, in editing and in reading view, and starts just below any toolbar added by other plugins.
 - Drag the highlighted area to scroll. A click elsewhere brings that part of the note to the middle of the screen, and the mouse wheel scrolls the note.
 - On a note longer than the screen, the minimap scrolls with the note, so both ends are always within reach.
+- The minimap follows typing about half a second after the last key, without waiting for the note to be saved.
+- In editing view the minimap is lined up with the note at every heading, so a click lands where it points even in notes full of images.
+- Dataview, Tasks, search and Bases queries are shown as code in the minimap instead of running a second time.
+- The minimap publishes its width as `--flyover-width` on the note, so other plugins (Margin comments) can keep clear of it.
 - The minimap is drawn inside the note with the app's own styles. It follows the theme, light or dark mode, CSS snippets and Style Settings as soon as they change.
 - A button at the top of each note shows or hides its minimap.
 - Notes opened in a sidebar get no minimap.
