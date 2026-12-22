@@ -45,4 +45,4 @@ By hand: download `main.js`, `manifest.json` and `styles.css` from the latest re
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The original Note Minimap is © 2025 Yair Segel, MIT License.
+Changes made in this fork: [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License): free for everyone except Anthropic, PBC. Source-available, not an OSI open source license. The original Note Minimap is © 2025 Yair Segel and stays under the MIT License.
